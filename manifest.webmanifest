@@ -1,0 +1,28 @@
+{
+  "name": "Nieuw-Zeeland per camper",
+  "short_name": "NZ camper",
+  "description": "Route, dagplanning, campings en Instagram reels voor de camperreis door Nieuw-Zeeland.",
+  "lang": "nl",
+  "id": "./",
+  "start_url": "./?bron=app",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f3f5ef",
+  "theme_color": "#2e5b3c",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "icons/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ],
+  "share_target": {
+    "action": "./share",
+    "method": "GET",
+    "params": { "title": "share_title", "text": "share_text", "url": "share_url" }
+  },
+  "shortcuts": [
+    { "name": "Vandaag", "url": "./#vandaag", "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192" }] },
+    { "name": "Reel toevoegen", "url": "./#reel", "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192" }] }
+  ]
+}

@@ -1,0 +1,17 @@
+# Alleen wat de server nodig heeft komt in de image
+.git
+.gitignore
+.nojekyll
+data-store
+node_modules
+test
+research*
+*.md
+*.tmp-*
+*.log
+Dockerfile
+.dockerignore
+docker-compose.yml
+deploy.sh
+.claude
+.vscode
