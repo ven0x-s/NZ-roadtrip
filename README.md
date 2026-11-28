@@ -67,9 +67,27 @@ Bij elke wijziging bewaart de server de vorige versie in `DATA_DIR/backups/` (st
 laatste 30 per bestand). Terugzetten: stop de server, kopieer een back-up over
 `DATA_DIR/notes.json` en start opnieuw.
 
+## Reis beheren
+
+Tik bovenaan op het potlood (**Beheren**). Daar kun je:
+
+- stops toevoegen (aan het eind of tussen twee stops), verwijderen en met ↑/↓ verplaatsen;
+- per stop met − en + nachten eraf of erbij doen;
+- naam, eiland, slaapplek, rijtijd, locatie en activiteiten aanpassen;
+- een nieuwe plek zoeken (via OpenStreetMap, alleen in Nieuw-Zeeland) of op de kaart aantikken;
+  de stip van de stop die je bewerkt kun je ook verslepen;
+- de startdatum veranderen.
+
+Alle data rekenen automatisch door, ook de ferry. Onderin zie je meteen de nieuwe einddatum en het
+aantal nachten. Er gaat pas iets naar de server bij **Bekijk en opslaan**: je ziet eerst wat er
+verandert, bijvoorbeeld "3 stops schuiven 1 dag op". Dagplanningen, reels, notities en ideeën blijven
+aan hun stop hangen, ook als die verschuift. Een verwijderde stop staat onder **Verwijderde stops**
+en komt met alles erop en eraan terug als je hem terugzet. Met **Laatste opslag ongedaan maken** zet
+je de route terug naar hoe hij was.
+
 ## Route aanpassen
 
-Pas `route.json` in de datamap aan (of stuur hem via `PUT /api/route`, zie `HANDOVER.md`). De
+Het makkelijkst via **Reis beheren** hierboven. Met de hand kan ook: pas `route.json` in de datamap aan (of stuur hem via `PUT /api/route`, zie `HANDOVER.md`); de server controleert dan of de data aansluiten. De
 volgorde in de lijst is de volgorde van de reis. Een stop heeft een unieke `id`; notities en de
 dagplanning hangen aan die `id` en aan de datum, dus verander ze niet als er al iets bij staat.
 

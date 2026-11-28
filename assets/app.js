@@ -23,6 +23,9 @@
     byId: {},
     days: [],
     dayByDate: {},
+    dayByKey: {},
+    routeSrv: null,      // { data, etag } van route.json op de server
+    admin: null,         // concept tijdens "Reis beheren"
     notes: {},           // wat de app toont (inclusief nog niet bevestigde wijzigingen)
     sugg: {},            // ideeën van het web per stop (suggestions.json)
     places: {},          // achtergrondinfo per stop (places.json), alleen lezen in de app
@@ -107,8 +110,9 @@
       campings: Array.isArray(e.campings) ? e.campings : [],
     };
   }
-  function peekDay(date) {
+  function peekDay(d) {
     const all = isObj(state.notes[DAYS_KEY]) ? state.notes[DAYS_KEY] : {};
+    const date = isObj(all[d.key]) ? d.key : d.date;
     const e = isObj(all[date]) ? all[date] : {};
     return { items: Array.isArray(e.items) ? e.items : [], note: typeof e.note === 'string' ? e.note : '' };
   }
@@ -120,8 +124,10 @@
     if (!Array.isArray(e.campings)) e.campings = [];
     return e;
   }
-  function dayEntry(doc, date) {
+  function dayEntry(doc, d) {
     const all = isObj(doc[DAYS_KEY]) ? doc[DAYS_KEY] : (doc[DAYS_KEY] = {});
+    if (!isObj(all[d.key]) && isObj(all[d.date])) { all[d.key] = all[d.date]; delete all[d.date]; } // oude sleutel op datum
+    const date = d.key;
     const e = isObj(all[date]) ? all[date] : (all[date] = {});
     if (!Array.isArray(e.items)) e.items = [];
     if (typeof e.note !== 'string') e.note = '';
@@ -131,10 +137,19 @@
     const out = new Map();
     const all = isObj(state.notes[DAYS_KEY]) ? state.notes[DAYS_KEY] : {};
     for (const [date, e] of Object.entries(all)) {
-      if (Array.isArray(e?.items)) e.items.forEach((it) => { if (it.ref) out.set(it.ref, date); });
+      const dt = keyDate(date);
+      if (dt && Array.isArray(e?.items)) e.items.forEach((it) => { if (it.ref) out.set(it.ref, dt); });
     }
     return out;
   }
+
+  /* Dagsleutel of (oude) datum naar de huidige datum van die dag; null als de dag niet (meer) in de reis zit. */
+  function keyDate(k) {
+    if (!k) return null;
+    if (state.dayByKey[k]) return state.dayByKey[k].date;
+    return /^\d{4}-\d{2}-\d{2}$/.test(k) && state.dayByDate[k] ? k : null;
+  }
+  const linkDate = (l) => keyDate(l.day);
 
   /* ---------- server ---------- */
   async function apiGet(name) {
@@ -149,6 +164,7 @@
     try {
       const [route, notes, sugg, places] = await Promise.all([apiGet('route'), apiGet('notes'), apiGet('suggestions').catch(() => null), apiGet('places').catch(() => null)]);
       state.placesEtag = places ? places.etag : null;
+      state.routeSrv = { data: route.data, etag: route.etag };
       state.api = true;
       state.offline = route.offline || notes.offline;
       state.srv.notes = { data: notes.data, etag: notes.etag };
@@ -175,7 +191,7 @@
     if (!state.api || refreshing || pendingSaves) return;
     refreshing = true;
     try {
-      const [n, g, pl] = await Promise.all([apiGet('notes'), apiGet('suggestions').catch(() => null), apiGet('places').catch(() => null)]);
+      const [n, g, pl, rt] = await Promise.all([apiGet('notes'), apiGet('suggestions').catch(() => null), apiGet('places').catch(() => null), apiGet('route').catch(() => null)]);
       const wasOffline = state.offline;
       state.offline = n.offline;
       let changed = false;
@@ -192,6 +208,13 @@
       if (pl && !pl.offline && pl.etag !== state.placesEtag) {
         state.placesEtag = pl.etag;
         state.places = isObj(pl.data) ? pl.data : {};
+        changed = true;
+      }
+      if (rt && !rt.offline && state.routeSrv && rt.etag !== state.routeSrv.etag) {
+        // Route aangepast op een ander apparaat. Tijdens beheren niet zomaar vervangen, wel melden.
+        state.routeSrv = { data: rt.data, etag: rt.etag };
+        if (state.admin) state.admin.remote = rt.etag !== state.admin.etag;
+        else applyRoute(rt.data);
         changed = true;
       }
       if (changed || wasOffline !== state.offline) rerender();
@@ -337,8 +360,11 @@
     });
   }
 
+  let adminMapOn = false;
   function renderMap() {
     if (!map) return;
+    if (state.view === 'admin' && state.admin && !state.sel) { drawAdminMap(); adminMapOn = true; return; }
+    if (adminMapOn) { adminMapOn = false; drawRoute(); }
     detailLayer.clearLayers();
     drawStops();
     if (!state.sel) return;
@@ -500,7 +526,7 @@
     const open = state.openMedia.has(l.id);
     const canEmbed = canEmbedMedia(m);
     const toggle = () => { if (open) state.openMedia.delete(l.id); else state.openMedia.add(l.id); rerender(); };
-    const day = l.day && state.dayByDate[l.day];
+    const day = state.dayByDate[linkDate(l)];
 
     const badge = m.kind === 'youtube'
       ? h('button', { type: 'button', class: 'thumb', 'aria-label': 'Video afspelen', onclick: toggle },
@@ -633,7 +659,7 @@
       store.set(KEY.tag, tag);
       const item = { id: uid('l'), url: m.url, kind: m.kind, title: $('#reelCaption').value.trim(), added: localDate() };
       if (tag) item.tag = tag;
-      if (day) item.day = day;
+      if (day) item.day = state.dayByDate[day].key;
       $('#reelSave').disabled = true;
       st.className = 'dlg-status'; st.textContent = 'Opslaan…';
       const ok = await save((doc) => {
@@ -725,7 +751,7 @@
       const i = stops.indexOf(stop);
       const arrive = stop.from === d;
       days.push({
-        date: d, n: days.length + 1, stop, island: stop.island,
+        date: d, n: days.length + 1, stop, island: stop.island, key: `${stop.id}@${diffDays(stop.from, d)}`,
         prev: arrive && i > 0 ? stops[i - 1] : null,
         arrive, sleeps: d < stop.to,
         ferry: state.route.ferry && state.route.ferry.date === d ? state.route.ferry : null,
@@ -733,6 +759,7 @@
     }
     state.days = days;
     state.dayByDate = Object.fromEntries(days.map((d) => [d.date, d]));
+    state.dayByKey = Object.fromEntries(days.map((d) => [d.key, d]));
   }
 
   const dayTitle = (d) => (d.prev ? `${d.prev.name} → ${d.stop.name}` : d.sleeps ? d.stop.name : `Vertrek uit ${d.stop.name}`);
@@ -741,7 +768,7 @@
   function planItems(d) {
     const acts = {};
     state.stops.forEach((s) => s.activities.forEach((a) => { acts[a.id] = a; }));
-    return peekDay(d.date).items.map((it) => ({ ...it, act: it.ref ? acts[it.ref] : null }));
+    return peekDay(d).items.map((it) => ({ ...it, act: it.ref ? acts[it.ref] : null }));
   }
 
   function tripStatus() {
@@ -770,9 +797,9 @@
 
   function dayRow(d) {
     const t = todayNZ();
-    const items = peekDay(d.date).items;
+    const items = peekDay(d).items;
     const done = items.filter((i) => i.done).length;
-    const vids = peek(d.stop.id).links.filter((l) => l.day === d.date).length;
+    const vids = peek(d.stop.id).links.filter((l) => linkDate(l) === d.date).length;
     const ideas = d.arrive ? suggFor(d.stop.id).filter((x) => x.status === 'nieuw').length : 0;
     const sl = sleepInfo(d);
     const chips = [];
@@ -818,10 +845,10 @@
     items.forEach((it, i) => {
       const cb = h('input', { type: 'checkbox', 'aria-label': `${it.text} gedaan`, checked: Boolean(it.done), disabled: !write });
       cb.addEventListener('change', () => save((doc) => {
-        const x = dayEntry(doc, d.date).items.find((k) => k.id === it.id); if (x) x.done = cb.checked;
+        const x = dayEntry(doc, d).items.find((k) => k.id === it.id); if (x) x.done = cb.checked;
       }, { ok: cb.checked ? 'Afgevinkt' : 'Weer open' }));
       const move = (dir) => save((doc) => {
-        const arr = dayEntry(doc, d.date).items;
+        const arr = dayEntry(doc, d).items;
         const a = arr.findIndex((k) => k.id === it.id), b = a + dir;
         if (a < 0 || b < 0 || b >= arr.length) return;
         [arr[a], arr[b]] = [arr[b], arr[a]];
@@ -839,7 +866,7 @@
           h('button', { type: 'button', class: 'iconbtn sm', 'aria-label': 'Omhoog', disabled: i === 0, onclick: () => move(-1), text: '↑' }),
           h('button', { type: 'button', class: 'iconbtn sm', 'aria-label': 'Omlaag', disabled: i === items.length - 1, onclick: () => move(1), text: '↓' }),
           confirmButton('×', () => save((doc) => {
-            const e = dayEntry(doc, d.date); e.items = e.items.filter((k) => k.id !== it.id);
+            const e = dayEntry(doc, d); e.items = e.items.filter((k) => k.id !== it.id);
           }, { ok: 'Verwijderd' }))) : null));
     });
     return { ul, count: items.length, done: items.filter((x) => x.done).length };
@@ -859,7 +886,7 @@
       const oldTime = time.value;
       text.value = ''; time.value = ''; // leeg vóór het opnieuw tekenen, anders komt de oude tekst terug
       const ok = await save((doc) => {
-        const e = dayEntry(doc, d.date); if (!e.items.some((k) => k.id === item.id)) e.items.push(item);
+        const e = dayEntry(doc, d); if (!e.items.some((k) => k.id === item.id)) e.items.push(item);
       }, { optimistic: false, ok: 'Toegevoegd' });
       btn.disabled = false;
       if (!ok) { text.value = t; time.value = oldTime; }
@@ -878,7 +905,7 @@
       const elsewhere = g.stop.activities.filter((a) => planned.has(a.id) && planned.get(a.id) !== d.date);
       if (!free.length && !elsewhere.length) continue;
       const addActs = (acts) => save((doc) => {
-        const e = dayEntry(doc, d.date);
+        const e = dayEntry(doc, d);
         acts.forEach((a) => { if (!e.items.some((k) => k.ref === a.id)) e.items.push({ id: uid('d'), ref: a.id, text: a.name, done: false }); });
       }, { ok: acts.length > 1 ? 'Ingepland' : `${acts[0].name} ingepland` });
       out.push(h('div', { class: 'pool' },
@@ -901,8 +928,8 @@
     const isToday = d.date === todayNZ();
     const sl = sleepInfo(d);
     const e = peek(s.id);
-    const dayVids = e.links.filter((l) => l.day === d.date);
-    const stopVids = e.links.filter((l) => !l.day);
+    const dayVids = e.links.filter((l) => linkDate(l) === d.date);
+    const stopVids = e.links.filter((l) => !linkDate(l));
     const plan = planList(d);
 
     const facts = [];
@@ -944,9 +971,9 @@
         !dayVids.length && !stopVids.length ? h('p', { class: 'hint', text: 'Nog geen reels voor deze dag.' }) : null,
         canWrite() ? h('button', { type: 'button', class: 'ghost', text: '+ Reel of link voor deze dag', onclick: () => openReel('', 'day:' + d.date) }) : null),
       notesEditor({
-        key: 'day-' + d.date, value: peekDay(d.date).note, title: 'Notities voor deze dag',
+        key: 'day-' + d.date, value: peekDay(d).note, title: 'Notities voor deze dag',
         placeholder: 'Boodschappen, tijden, reserveringsnummers…',
-        onSave: (text) => save((doc) => { dayEntry(doc, d.date).note = text; }, { optimistic: false, ok: 'Notitie opgeslagen' }),
+        onSave: (text) => save((doc) => { dayEntry(doc, d).note = text; }, { optimistic: false, ok: 'Notitie opgeslagen' }),
       }),
       h('button', { type: 'button', class: 'ghost', text: `Alles over ${s.name} ›`, onclick: () => go({ type: 'stop', id: s.id }) }));
     p.append(det);
@@ -1077,7 +1104,8 @@
     const out = new Map();
     const all = isObj(state.notes[DAYS_KEY]) ? state.notes[DAYS_KEY] : {};
     for (const [date, e] of Object.entries(all)) {
-      if (Array.isArray(e?.items)) e.items.forEach((it) => { if (it.sugg) out.set(it.sugg.stop + '|' + it.sugg.id, date); });
+      const dt = keyDate(date);
+      if (dt && Array.isArray(e?.items)) e.items.forEach((it) => { if (it.sugg) out.set(it.sugg.stop + '|' + it.sugg.id, dt); });
     }
     return out;
   }
@@ -1091,7 +1119,7 @@
 
   function planIdea(stopId, it, date) {
     save((doc) => {
-      const e = dayEntry(doc, date);
+      const e = dayEntry(doc, state.dayByDate[date]);
       if (!e.items.some((k) => k.sugg && k.sugg.stop === stopId && k.sugg.id === it.id)) {
         e.items.push({ id: uid('d'), text: it.title, sugg: { stop: stopId, id: it.id }, done: false });
       }
@@ -1391,7 +1419,8 @@
     const focusKey = document.activeElement?.dataset?.keep;
     p.replaceChildren();
     document.querySelectorAll('.tabs button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === state.view)));
-    if (!state.sel) (state.view === 'days' ? renderDayList : renderStopList)(p);
+    document.body.classList.toggle('admin-mode', state.view === 'admin' && !state.sel);
+    if (!state.sel) (state.view === 'admin' ? renderAdmin : state.view === 'days' ? renderDayList : renderStopList)(p);
     else (state.sel.type === 'day' ? renderDayDetail : renderStopDetail)(p);
     p.querySelectorAll('[data-keep]').forEach((el) => {
       const k = el.dataset.keep;
@@ -1413,13 +1442,14 @@
 
   /* ---------- navigatie ---------- */
   function hashFor(sel, view) {
-    if (!sel) return view === 'stops' ? '#stops' : '';
+    if (!sel) return view === 'stops' ? '#stops' : view === 'admin' ? '#beheren' : '';
     return sel.type === 'day' ? '#dag-' + sel.id : '#' + sel.id;
   }
   function parseHash() {
     const raw = decodeURIComponent(location.hash.slice(1));
     if (!raw) return { sel: null, view: 'days' };
     if (raw === 'stops' || raw === 'dagen') return { sel: null, view: raw === 'stops' ? 'stops' : 'days' };
+    if (raw === 'beheren') return { sel: null, view: 'admin' };
     const m = raw.match(/^dag-(\d{4}-\d{2}-\d{2})$/);
     if (m && state.dayByDate[m[1]]) return { sel: { type: 'day', id: m[1] }, view: 'days' };
     if (state.byId[raw]) return { sel: { type: 'stop', id: raw }, view: 'stops' };
@@ -1433,7 +1463,8 @@
     if (sel && sel.type === 'stop' && !state.byId[sel.id]) sel = null;
     state.sel = sel;
     state.view = view || (sel ? (sel.type === 'day' ? 'days' : 'stops') : state.view);
-    store.set(KEY.view, state.view);
+    if (state.view !== 'admin') store.set(KEY.view, state.view);
+    if (state.view !== 'admin' && state.admin && !adminDirty()) state.admin = null; // concept zonder wijzigingen niet bewaren
     if (sel) {
       const isl = sel.type === 'day' ? state.dayByDate[sel.id].island : state.byId[sel.id].island;
       if (state.island !== 'alles' && state.island !== isl) setIsland(isl, { keepSelection: true });
@@ -1488,13 +1519,533 @@
     });
   }
 
+  /* ---------- reis beheren (route.json bewerken) ---------- */
+  /* Werkt op een kopie (concept). Data worden steeds opnieuw berekend vanaf de startdatum; pas bij
+     "Opslaan" gaat de nieuwe route naar de server. Stop-ids veranderen nooit: notities, ideeën,
+     plekinfo en dagplanningen (sleutel "<stopId>@<dag>") blijven er dus aan hangen. */
+  const inNZ = (lat, lng) => Number.isFinite(lat) && Number.isFinite(lng) && lat >= -48 && lat <= -34 && lng >= 165 && lng <= 179;
+  function slugify(t) {
+    return String(t || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, '');
+  }
+  function uniqueId(base, taken) {
+    let id = base || 'stop';
+    if (!/^[a-z0-9]/.test(id)) id = 'stop-' + id;
+    let c = id, i = 2;
+    while (taken.has(c)) c = `${id}-${i++}`;
+    return c;
+  }
+  const guessIsland = (lat, lng) => (lat > -40.5 ? 'noord' : lat < -41.75 ? 'zuid' : lng >= 174.6 ? 'noord' : 'zuid');
+  const round5 = (x) => Math.round(x * 1e5) / 1e5;
+
+  function adminIds() {
+    const a = state.admin;
+    return new Set([...a.draft.stops, ...a.draft.deleted, ...a.base.stops, ...(a.base.deleted || [])].map((s) => s.id));
+  }
+  function adminActIds() {
+    const ids = new Set();
+    for (const s of [...state.admin.draft.stops, ...state.admin.draft.deleted]) (s.activities || []).forEach((x) => ids.add(x.id));
+    return ids;
+  }
+
+  function ferryCheck(dr) {
+    if (!dr.ferry) return { ok: true, none: true };
+    const st = dr.stops, sw = [];
+    for (let i = 1; i < st.length; i++) if (st[i].island !== st[i - 1].island) sw.push(i);
+    if (sw.length === 1) return { ok: true, date: st[sw[0]].from, from: st[sw[0] - 1], to: st[sw[0]] };
+    return { ok: false, msg: sw.length === 0 ? 'Er is geen overgang meer tussen de eilanden; de ferry-datum is niet aangepast.' : 'De route wisselt meer dan één keer van eiland; controleer de ferry zelf.' };
+  }
+  /* Rekent alle data opnieuw uit vanaf de startdatum en zet de ferry op de dag van de eilandwissel. */
+  function recompute() {
+    const a = state.admin, dr = a.draft;
+    let cur = a.start;
+    dr.stops.forEach((s) => { s.from = cur; s.to = addDays(cur, s.nights); cur = s.to; });
+    const f = ferryCheck(dr);
+    if (f.date) dr.ferry.date = f.date;
+    return f;
+  }
+
+  /* Wat hangt er aan een stop? Voor waarschuwingen bij verwijderen. */
+  function stopData(id) {
+    const e = peek(id);
+    const days = isObj(state.notes[DAYS_KEY]) ? state.notes[DAYS_KEY] : {};
+    let plans = 0;
+    for (const [k, v] of Object.entries(days)) if (k.startsWith(id + '@') && isObj(v)) plans += (v.items || []).length + (v.note ? 1 : 0);
+    const parts = [];
+    if (e.notes.trim()) parts.push('notities');
+    if (e.links.length) parts.push(plural(e.links.length, 'reel/link', 'reels/links'));
+    if (e.campings.length) parts.push(plural(e.campings.length, 'camping', 'campings'));
+    if (plans) parts.push(plural(plans, 'planningsitem', 'planningsitems'));
+    const ideas = suggFor(id).length;
+    if (ideas) parts.push(plural(ideas, 'idee', 'ideeën'));
+    if (placeOf(id)) parts.push('plekinfo');
+    return { total: parts.length, label: parts.join(', ') };
+  }
+
+  function validKeys(stops) {
+    const v = new Set();
+    stops.forEach((s, i) => { const max = i === stops.length - 1 ? s.nights : s.nights - 1; for (let k = 0; k <= max; k++) v.add(`${s.id}@${k}`); });
+    return v;
+  }
+
+  function adminChanges() {
+    const a = state.admin, B = a.base, D = a.draft;
+    const lines = [], warn = [];
+    const bById = Object.fromEntries(B.stops.map((s) => [s.id, s]));
+    const dIds = new Set(D.stops.map((s) => s.id));
+    const bDel = new Set((B.deleted || []).map((s) => s.id));
+    if (!D.stops.length) return { lines: ['Geen stops over'], warn: ['Een route heeft minstens één stop nodig.'], blocked: true };
+    if (B.stops[0].from !== D.stops[0].from) lines.push(`Startdatum: ${fmtDate(B.stops[0].from)} → ${fmtDate(D.stops[0].from)}`);
+    D.stops.forEach((s) => { if (!bById[s.id]) lines.push(bDel.has(s.id) ? `Teruggezet: ${s.name}` : `Nieuwe stop: ${s.name} (${nightsLabel(s.nights)})`); });
+    B.stops.forEach((s) => {
+      if (dIds.has(s.id)) return;
+      lines.push(`Verwijderd: ${s.name}`);
+      const c = stopData(s.id);
+      if (c.total) warn.push(`${s.name} heeft ${c.label}. Dat blijft bewaard onder "Verwijderde stops" en komt terug als je de stop terugzet.`);
+    });
+    const common = D.stops.filter((s) => bById[s.id]);
+    common.forEach((s) => {
+      const o = bById[s.id];
+      if (o.name !== s.name) lines.push(`Naam: ${o.name} → ${s.name}`);
+      if (o.nights !== s.nights) lines.push(`${s.name}: ${o.nights} → ${nightsLabel(s.nights)}`);
+      if (o.island !== s.island) lines.push(`${s.name}: nu op het ${state.route.islands?.[s.island]?.name || s.island}`);
+      const other = ['sleep', 'arrive', 'lat', 'lng'].some((k) => (o[k] || '') !== (s[k] || '')) || JSON.stringify(o.activities || []) !== JSON.stringify(s.activities || []);
+      if (other) lines.push(`${s.name}: gegevens aangepast`);
+    });
+    const bOrder = B.stops.map((s) => s.id).filter((id) => dIds.has(id));
+    if (bOrder.join() !== common.map((s) => s.id).join()) lines.push('De volgorde van de stops is veranderd');
+    const shifts = {};
+    common.forEach((s) => { const d = diffDays(bById[s.id].from, s.from); if (d) (shifts[d] = shifts[d] || []).push(s.name); });
+    Object.keys(shifts).map(Number).sort((x, y) => x - y).forEach((d) => {
+      const n = shifts[d].length;
+      lines.push(`${plural(n, 'stop', 'stops')} ${n === 1 ? 'schuift' : 'schuiven'} ${plural(Math.abs(d), 'dag', 'dagen')} ${d > 0 ? 'op' : 'naar voren'}`);
+    });
+    const bEnd = B.stops[B.stops.length - 1].to, dEnd = D.stops[D.stops.length - 1].to;
+    if (bEnd !== dEnd) lines.push(`Einddatum: ${fmtDate(bEnd)} → ${fmtDate(dEnd)}`);
+    if (B.ferry && D.ferry && B.ferry.date !== D.ferry.date) lines.push(`Ferry: ${fmtDate(B.ferry.date)} → ${fmtDate(D.ferry.date)}`);
+    const fc = ferryCheck(D);
+    if (!fc.ok) warn.push(fc.msg);
+    // Dagplanningen en reels die buiten de nieuwe nachten vallen (blijven bewaard).
+    const before = validKeys(B.stops), after = validKeys(D.stops);
+    const lost = new Set();
+    const days = isObj(state.notes[DAYS_KEY]) ? state.notes[DAYS_KEY] : {};
+    for (const [k, v] of Object.entries(days)) {
+      if (dIds.has(k.split('@')[0]) && before.has(k) && !after.has(k) && isObj(v) && ((v.items || []).length || v.note)) lost.add(k);
+    }
+    D.stops.forEach((s) => peek(s.id).links.forEach((l) => { if (l.day && before.has(l.day) && !after.has(l.day)) lost.add(l.day); }));
+    if (lost.size) {
+      const names = [...lost].map((k) => { const [id, n] = k.split('@'); return `${D.stops.find((x) => x.id === id)?.name} dag ${+n + 1}`; });
+      warn.push(`${plural(lost.size, 'dag met planning of reels valt', 'dagen met planning of reels vallen')} weg (${names.join(', ')}). Niets wordt gewist: verleng je later weer, dan komt het terug.`);
+    }
+    return { lines, warn, blocked: false };
+  }
+
+  const adminDirty = () => state.admin && JSON.stringify(cleanRoute(state.admin.draft)) !== JSON.stringify(cleanRoute(state.admin.base));
+  function cleanRoute(r) {
+    const out = clone(r);
+    out.deleted = (out.deleted || []);
+    out.stops.forEach((s) => { ['sleep', 'arrive'].forEach((k) => { if (s[k] === '' || s[k] == null) delete s[k]; }); });
+    if (!out.deleted.length) delete out.deleted;
+    return out;
+  }
+
+  function startAdmin() {
+    if (!canWrite() || !state.routeSrv) { toast(state.api ? 'Offline: beheren kan weer zodra er verbinding is.' : 'Alleen lezen: deze versie van de site heeft geen opslag.', true); return false; }
+    const base = clone(state.routeSrv.data);
+    const draft = clone(base);
+    draft.deleted = draft.deleted || [];
+    draft.stops.forEach((s) => { s.activities = Array.isArray(s.activities) ? s.activities : []; });
+    state.admin = { base, draft, etag: state.routeSrv.etag, start: base.stops[0].from, editing: null, adding: null, remote: false };
+    return true;
+  }
+  function exitAdmin() {
+    if (adminDirty() && !confirm('Je hebt wijzigingen die nog niet zijn opgeslagen. Weggooien?')) return;
+    state.admin = null;
+    drawRoute();
+    go(null, 'stops');
+  }
+  function adminRender() { recompute(); renderPanel(); renderMap(); }
+
+  /* Alleen de samenvatting bijwerken (tijdens typen geen hele herbouw). */
+  function updateAdminBar() {
+    recompute();
+    const bar = $('#admBar');
+    if (bar) bar.replaceWith(adminBar());
+    document.querySelectorAll('[data-dates]').forEach((el) => {
+      const s = state.admin.draft.stops.find((x) => x.id === el.dataset.dates);
+      if (s) el.textContent = `${fmtDate(s.from)} – ${fmtDate(s.to)}`;
+    });
+  }
+
+  function adminBar() {
+    const a = state.admin, D = a.draft;
+    const nights = D.stops.reduce((t, s) => t + s.nights, 0);
+    const end = D.stops.length ? D.stops[D.stops.length - 1].to : a.start;
+    const ch = adminDirty() ? adminChanges() : null;
+    return h('div', { class: 'adm-bar', id: 'admBar' },
+      h('div', { class: 'adm-sum' },
+        h('b', { text: `${fmtDate(a.start)} – ${fmtDate(end)}` }),
+        h('span', { text: `${plural(nights, 'nacht', 'nachten')} · ${plural(D.stops.length, 'stop', 'stops')}` }),
+        ch ? h('span', { class: 'adm-dirty', text: plural(ch.lines.length, 'wijziging', 'wijzigingen') + (ch.warn.length ? ' · let op' : '') }) : h('span', { class: 'adm-clean', text: 'Geen wijzigingen' })),
+      h('div', { class: 'adm-bar-btns' },
+        h('button', { type: 'button', class: 'ghost', disabled: !ch, text: 'Herstel', onclick: () => { if (confirm('Alle niet-opgeslagen wijzigingen weggooien?')) { startAdmin(); adminRender(); } } }),
+        h('button', { type: 'button', class: 'primary', disabled: !ch, text: 'Bekijk en opslaan', onclick: openAdminPreview })));
+  }
+
+  /* --- Nominatim (OpenStreetMap) zoeken: alleen op verzoek, max 1 per seconde, met cache --- */
+  const geoCache = new Map();
+  let geoLast = 0;
+  async function geocode(q) {
+    const key = q.trim().toLowerCase();
+    if (geoCache.has(key)) return geoCache.get(key);
+    const wait = geoLast + 1100 - Date.now();
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    geoLast = Date.now();
+    const url = 'https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=nz&limit=6&accept-language=nl&q=' + encodeURIComponent(q.trim());
+    const r = await fetch(url, { headers: { Accept: 'application/json' } });
+    if (!r.ok) throw new Error('status ' + r.status);
+    const out = (await r.json()).map((x) => ({
+      name: x.name || String(x.display_name || '').split(',')[0],
+      sub: String(x.display_name || '').split(',').slice(1, 4).join(',').trim(),
+      lat: round5(+x.lat), lng: round5(+x.lon),
+    })).filter((x) => inNZ(x.lat, x.lng));
+    geoCache.set(key, out);
+    return out;
+  }
+  function placeSearch(onPick, placeholder = 'Zoek een plaats, bijv. Kaikōura') {
+    const inp = h('input', { type: 'search', placeholder, 'aria-label': 'Plaats zoeken', enterkeyhint: 'search', 'data-keep': 'geo-q' });
+    const btn = h('button', { type: 'submit', class: 'ghost', text: 'Zoeken' });
+    const list = h('div', { class: 'geo-results', role: 'list' });
+    const form = h('form', { class: 'geo', role: 'search', onsubmit: async (ev) => {
+      ev.preventDefault();
+      const q = inp.value.trim();
+      if (q.length < 2) { inp.focus(); return; }
+      btn.disabled = true; btn.textContent = 'Zoeken…';
+      list.replaceChildren();
+      try {
+        const res = await geocode(q);
+        list.replaceChildren(...(res.length ? res.map((x) => h('button', { type: 'button', class: 'geo-hit', role: 'listitem', onclick: () => onPick(x) },
+          h('b', { text: x.name }), h('span', { text: x.sub }))) : [h('p', { class: 'hint', text: 'Niets gevonden in Nieuw-Zeeland. Probeer een andere naam, of tik de plek aan op de kaart.' })]));
+      } catch {
+        list.replaceChildren(h('p', { class: 'hint', text: 'Zoeken lukt nu niet (geen verbinding?). Tik de plek aan op de kaart.' }));
+      } finally { btn.disabled = false; btn.textContent = 'Zoeken'; }
+    } }, h('div', { class: 'geo-row' }, inp, btn), list, h('p', { class: 'geo-credit', text: 'Zoeken via OpenStreetMap Nominatim' }));
+    return form;
+  }
+
+  function stepper(value, onChange, label) {
+    return h('div', { class: 'stepper', role: 'group', 'aria-label': label },
+      h('button', { type: 'button', 'aria-label': 'Eén nacht minder', disabled: value <= 1, onclick: () => onChange(value - 1), text: '−' }),
+      h('span', { class: 'stepper-v', text: nightsLabel(value) }),
+      h('button', { type: 'button', 'aria-label': 'Eén nacht meer', disabled: value >= 60, onclick: () => onChange(value + 1), text: '+' }));
+  }
+
+  function field(label, input) { return h('label', { class: 'fld' }, h('span', { text: label }), input); }
+  function textInput(value, onInput, attrs = {}) {
+    const el = h('input', { type: 'text', ...attrs });
+    el.value = value ?? '';
+    el.addEventListener('input', () => { onInput(el.value); updateAdminBar(); });
+    return el;
+  }
+
+  function coordEditor(obj, label = 'Locatie') {
+    const lat = h('input', { type: 'text', inputmode: 'decimal', 'aria-label': 'Breedtegraad', value: obj.lat ?? '' });
+    const lng = h('input', { type: 'text', inputmode: 'decimal', 'aria-label': 'Lengtegraad', value: obj.lng ?? '' });
+    const msg = h('span', { class: 'hint' });
+    const upd = () => {
+      const la = parseFloat(lat.value.replace(',', '.')), ln = parseFloat(lng.value.replace(',', '.'));
+      if (inNZ(la, ln)) { obj.lat = round5(la); obj.lng = round5(ln); msg.textContent = ''; updateAdminBar(); renderMap(); }
+      else msg.textContent = 'Deze coördinaten liggen niet in Nieuw-Zeeland.';
+    };
+    lat.addEventListener('change', upd); lng.addEventListener('change', upd);
+    return h('div', { class: 'fld' }, h('span', { text: label }),
+      h('div', { class: 'coord-row' }, lat, lng,
+        h('button', { type: 'button', class: 'ghost', text: 'Kies op kaart', onclick: () => startPicking((la, ln) => { obj.lat = la; obj.lng = ln; adminRender(); }) })),
+      msg);
+  }
+
+  function activitiesEditor(s) {
+    const list = h('div', { class: 'adm-acts' });
+    s.activities.forEach((act, i) => {
+      list.append(h('div', { class: 'adm-act' },
+        h('div', { class: 'adm-act-main' },
+          textInput(act.name, (v) => { act.name = v; }, { 'aria-label': 'Naam activiteit', placeholder: 'Naam' }),
+          textInput(act.tip || '', (v) => { if (v) act.tip = v; else delete act.tip; }, { 'aria-label': 'Tip', placeholder: 'Tip (optioneel)' })),
+        h('div', { class: 'adm-act-btns' },
+          h('button', { type: 'button', class: 'iconbtn sm', 'aria-label': 'Op kaart kiezen', title: `${act.lat}, ${act.lng}`, text: '⌖', onclick: () => startPicking((la, ln) => { act.lat = la; act.lng = ln; adminRender(); }) }),
+          h('button', { type: 'button', class: 'iconbtn sm', 'aria-label': 'Omhoog', disabled: i === 0, text: '↑', onclick: () => { [s.activities[i - 1], s.activities[i]] = [s.activities[i], s.activities[i - 1]]; adminRender(); } }),
+          confirmButton('×', () => { s.activities.splice(i, 1); adminRender(); }))));
+    });
+    const name = h('input', { type: 'text', placeholder: 'Nieuwe activiteit', 'aria-label': 'Nieuwe activiteit', 'data-keep': 'newact-' + s.id });
+    const add = h('form', { class: 'addrow', onsubmit: (ev) => {
+      ev.preventDefault();
+      const n = name.value.trim();
+      if (!n) { name.focus(); return; }
+      const id = uniqueId(`${s.id}-${slugify(n) || 'activiteit'}`, adminActIds());
+      s.activities.push({ id, name: n, lat: s.lat, lng: s.lng });
+      name.value = '';
+      adminRender();
+      toast('Activiteit toegevoegd; zet hem met ⌖ op de juiste plek');
+    } }, name, h('button', { type: 'submit', class: 'ghost', text: '+ Activiteit' }));
+    return h('div', { class: 'fld' }, h('span', { text: 'Activiteiten' }), list, add);
+  }
+
+  function stopEditor(s, i) {
+    const a = state.admin;
+    const data = stopData(s.id);
+    return h('div', { class: 'adm-edit' },
+      field('Naam', textInput(s.name, (v) => { s.name = v; })),
+      h('div', { class: 'row2' },
+        field('Eiland', (() => {
+          const sel = h('select', null, Object.entries(state.route.islands || { zuid: { name: 'Zuidereiland' }, noord: { name: 'Noordereiland' } }).map(([v, x]) => h('option', { value: v, text: x.name, selected: v === s.island })));
+          sel.addEventListener('change', () => { s.island = sel.value; adminRender(); });
+          return sel;
+        })()),
+        field('Slapen', textInput(s.sleep || '', (v) => { s.sleep = v; }, { placeholder: 'Hotel of camping (optioneel)' }))),
+      field('Aankomst / rijtijd', textInput(s.arrive || '', (v) => { s.arrive = v; }, { placeholder: 'Bijv. Ca. 3 u rijden vanaf Christchurch' })),
+      coordEditor(s),
+      placeSearch((x) => { s.lat = x.lat; s.lng = x.lng; adminRender(); toast(`Locatie: ${x.name}`); }, 'Zoek een nieuwe locatie voor deze stop'),
+      activitiesEditor(s),
+      h('div', { class: 'adm-danger' },
+        data.total ? h('p', { class: 'hint', text: `Let op: hier hangt ${data.label} aan. Bij verwijderen blijft dat bewaard en kun je de stop later terugzetten.` }) : null,
+        a.draft.stops.length > 1 ? confirmButton('Stop verwijderen', () => {
+          const [gone] = a.draft.stops.splice(i, 1);
+          a.draft.deleted.push({ ...gone, deletedAt: localDate(), deletedIndex: i });
+          a.editing = null;
+          adminRender();
+          toast(`${gone.name} verwijderd (nog niet opgeslagen)`);
+        }) : null));
+  }
+
+  function newStopForm(index) {
+    const a = state.admin;
+    const nw = a.adding.stop;
+    const nameIn = h('input', { type: 'text', placeholder: 'Naam van de stop', 'aria-label': 'Naam van de nieuwe stop' });
+    nameIn.value = nw.name || '';
+    nameIn.addEventListener('input', () => { nw.name = nameIn.value; addBtn.disabled = !(nw.name.trim() && inNZ(nw.lat, nw.lng)); });
+    const addBtn = h('button', { type: 'button', class: 'primary', text: 'Stop toevoegen', disabled: !(nw.name?.trim() && inNZ(nw.lat, nw.lng)), onclick: () => {
+      const id = uniqueId(slugify(nw.name), adminIds());
+      const stop = { id, island: nw.island || guessIsland(nw.lat, nw.lng), name: nw.name.trim(), from: a.start, to: a.start, nights: nw.nights, lat: nw.lat, lng: nw.lng, activities: [] };
+      a.draft.stops.splice(index, 0, stop);
+      a.adding = null;
+      a.editing = id;
+      adminRender();
+      toast(`${stop.name} toegevoegd (nog niet opgeslagen)`);
+    } });
+    const where = index === 0 ? 'aan het begin' : index >= a.draft.stops.length ? 'aan het eind' : `na ${a.draft.stops[index - 1].name}`;
+    return h('li', { class: 'adm-new' },
+      h('p', { class: 'pl-h', text: `Nieuwe stop ${where}` }),
+      placeSearch((x) => { nw.lat = x.lat; nw.lng = x.lng; nw.island = guessIsland(x.lat, x.lng); if (!nw.name || nw.autoName) { nw.name = x.name; nw.autoName = true; } adminRender(); }),
+      field('Naam', nameIn),
+      h('div', { class: 'row2' },
+        h('div', { class: 'fld' }, h('span', { text: 'Nachten' }), stepper(nw.nights, (v) => { nw.nights = v; adminRender(); }, 'Nachten')),
+        h('div', { class: 'fld' }, h('span', { text: 'Plek' }),
+          h('p', { class: 'hint', text: inNZ(nw.lat, nw.lng) ? `${nw.lat}, ${nw.lng} · ${state.route.islands?.[nw.island || guessIsland(nw.lat, nw.lng)]?.name || ''}` : 'Zoek hierboven of tik op de kaart' }),
+          h('button', { type: 'button', class: 'ghost', text: 'Kies op kaart', onclick: () => startPicking((la, ln) => { nw.lat = la; nw.lng = ln; nw.island = guessIsland(la, ln); adminRender(); }) }))),
+      h('div', { class: 'btnrow' }, h('button', { type: 'button', class: 'ghost', text: 'Annuleren', onclick: () => { a.adding = null; adminRender(); } }), h('span', { class: 'grow' }), addBtn));
+  }
+
+  function insertButton(index) {
+    return h('li', { class: 'adm-ins' }, h('button', { type: 'button', class: 'adm-ins-btn', onclick: () => {
+      state.admin.adding = { index, stop: { name: '', nights: 1, lat: NaN, lng: NaN } };
+      state.admin.editing = null;
+      adminRender();
+    } }, index >= state.admin.draft.stops.length ? '+ Stop toevoegen aan het eind' : '+ Stop invoegen'));
+  }
+
+  function adminStopCard(s, i) {
+    const a = state.admin;
+    const editing = a.editing === s.id;
+    const isNew = !a.base.stops.some((x) => x.id === s.id);
+    const move = (dir) => { const arr = a.draft.stops; [arr[i], arr[i + dir]] = [arr[i + dir], arr[i]]; adminRender(); };
+    return h('li', { class: 'adm-stop' + (editing ? ' editing' : '') + (s.island === 'noord' ? ' n' : '') },
+      h('div', { class: 'adm-row' },
+        h('span', { class: 'num' + (s.island === 'noord' ? ' n' : ''), text: i + 1 }),
+        h('div', { class: 'adm-main' },
+          h('span', { class: 'stop-name', text: s.name || '(zonder naam)' }),
+          h('span', { class: 'stop-date', 'data-dates': s.id, text: `${fmtDate(s.from)} – ${fmtDate(s.to)}` }),
+          isNew ? h('span', { class: 'chip idea', text: 'nieuw' }) : null),
+        stepper(s.nights, (v) => { s.nights = v; adminRender(); }, `Nachten in ${s.name}`)),
+      h('div', { class: 'adm-row2' },
+        h('button', { type: 'button', class: 'iconbtn sm', 'aria-label': `${s.name} omhoog`, disabled: i === 0, text: '↑', onclick: () => move(-1) }),
+        h('button', { type: 'button', class: 'iconbtn sm', 'aria-label': `${s.name} omlaag`, disabled: i === a.draft.stops.length - 1, text: '↓', onclick: () => move(1) }),
+        h('span', { class: 'grow' }),
+        h('button', { type: 'button', class: 'small' + (editing ? ' on' : ''), text: editing ? 'Klaar' : 'Bewerken', onclick: () => { a.editing = editing ? null : s.id; a.adding = null; adminRender(); if (!editing) fitAdminStop(s); } })),
+      editing ? stopEditor(s, i) : null);
+  }
+
+  function renderAdmin(p) {
+    if (!state.admin && !startAdmin()) { state.view = 'stops'; renderStopList(p); return; }
+    const a = state.admin;
+    const fc = recompute();
+    const D = a.draft;
+    const startIn = h('input', { type: 'date', value: a.start, 'aria-label': 'Startdatum van de reis' });
+    startIn.addEventListener('change', () => { if (/^\d{4}-\d{2}-\d{2}$/.test(startIn.value)) { a.start = startIn.value; adminRender(); } });
+
+    const list = h('ol', { class: 'adm-list' });
+    D.stops.forEach((s, i) => {
+      if (a.adding && a.adding.index === i) list.append(newStopForm(i));
+      else if (i > 0) list.append(insertButton(i));
+      list.append(adminStopCard(s, i));
+    });
+    if (a.adding && a.adding.index >= D.stops.length) list.append(newStopForm(D.stops.length));
+    else list.append(insertButton(D.stops.length));
+
+    const deleted = D.deleted;
+    p.append(
+      h('div', { class: 'list-head' },
+        h('div', null, h('h2', { text: 'Reis beheren' }), h('div', { class: 'maori', text: 'Stops toevoegen, verschuiven en nachten aanpassen' })),
+        h('button', { type: 'button', class: 'iconbtn', text: 'Klaar', onclick: exitAdmin })),
+      h('div', { class: 'detail adm' },
+        a.remote ? h('div', { class: 'adm-warn' }, h('p', { text: 'De route is intussen op een ander apparaat aangepast.' }),
+          h('button', { type: 'button', class: 'small', text: 'Nieuwste versie laden', onclick: () => { if (!adminDirty() || confirm('Je eigen wijzigingen gaan dan verloren. Doorgaan?')) { startAdmin(); adminRender(); } } })) : null,
+        h('section', { class: 'sec' },
+          h('h3', null, 'Reis'),
+          h('div', { class: 'row2' },
+            field('Startdatum', startIn),
+            h('div', { class: 'fld' }, h('span', { text: 'Einddatum' }), h('b', { class: 'adm-end', text: fmtLong(D.stops[D.stops.length - 1].to) }))),
+          D.ferry ? h('p', { class: 'adm-ferry' + (fc.ok ? '' : ' bad') }, h('b', { text: 'Ferry: ' }),
+            fc.ok ? `${fmtLong(D.ferry.date)}, van ${fc.from.name} naar ${fc.to.name}` : fc.msg) : null,
+          h('div', { class: 'btnrow' },
+            h('span', { class: 'hint', text: 'Data van alle stops worden automatisch doorgerekend.' }),
+            h('span', { class: 'grow' }),
+            h('button', { type: 'button', class: 'linkbtn', text: 'Laatste opslag ongedaan maken', onclick: undoLastRoute }))),
+        list,
+        deleted.length ? h('section', { class: 'sec' },
+          h('h3', null, h('span', { text: 'Verwijderde stops' }), h('span', { text: deleted.length })),
+          h('p', { class: 'hint', text: 'Notities, reels, planning en ideeën van deze stops zijn bewaard. Terugzetten zet de stop weer op zijn oude plek.' }),
+          deleted.map((s, j) => h('div', { class: 'adm-del' },
+            h('div', null, h('b', { text: s.name }), h('span', { class: 'hint', text: ` · ${nightsLabel(s.nights)}${s.deletedAt ? ' · verwijderd ' + fmtDate(s.deletedAt) : ''}${stopData(s.id).total ? ' · ' + stopData(s.id).label : ''}` })),
+            h('button', { type: 'button', class: 'small', text: 'Terugzetten', onclick: () => {
+              const [st] = deleted.splice(j, 1);
+              const at = Math.min(Number.isInteger(st.deletedIndex) ? st.deletedIndex : D.stops.length, D.stops.length);
+              delete st.deletedAt; delete st.deletedIndex;
+              D.stops.splice(at, 0, st);
+              adminRender();
+              toast(`${st.name} teruggezet (nog niet opgeslagen)`);
+            } })))) : null),
+      adminBar());
+  }
+
+  function fitAdminStop(s) {
+    if (!map || !inNZ(s.lat, s.lng)) return;
+    map.flyTo([s.lat, s.lng], 10, { duration: matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 0.5 });
+  }
+
+  function drawAdminMap() {
+    routeLayer.clearLayers(); stopLayer.clearLayers(); detailLayer.clearLayers();
+    const a = state.admin, st = a.draft.stops;
+    for (let i = 1; i < st.length; i++) {
+      const sameIsland = st[i].island === st[i - 1].island;
+      L.polyline([[st[i - 1].lat, st[i - 1].lng], [st[i].lat, st[i].lng]], {
+        color: cssVar(st[i].island === 'noord' && sameIsland ? '--route-n' : sameIsland ? '--route' : '--muted'), weight: 3, opacity: .9, dashArray: sameIsland ? null : '4 7',
+      }).addTo(routeLayer);
+    }
+    st.forEach((s, i) => {
+      const on = a.editing === s.id;
+      const m = L.marker([s.lat, s.lng], {
+        draggable: on, zIndexOffset: on ? 1000 : 0, title: s.name,
+        icon: L.divIcon({ className: '', iconSize: [26, 26], iconAnchor: [13, 13], html: `<div class="mk ${s.island === 'noord' ? 'n' : ''} ${on ? 'on' : ''}">${i + 1}</div>` }),
+      }).bindTooltip(esc(`${i + 1}. ${s.name}${on ? ' (sleep om te verplaatsen)' : ''}`), { direction: 'top', offset: [0, -12] });
+      m.on('click', () => { a.editing = s.id; a.adding = null; adminRender(); });
+      m.on('dragend', () => {
+        const ll = m.getLatLng();
+        if (inNZ(ll.lat, ll.lng)) { s.lat = round5(ll.lat); s.lng = round5(ll.lng); }
+        adminRender();
+      });
+      m.addTo(stopLayer);
+      if (on) s.activities.forEach((x) => L.circleMarker([x.lat, x.lng], { radius: 6, color: cssVar('--hot'), weight: 2, fillColor: cssVar('--panel'), fillOpacity: 1 }).bindTooltip(esc(x.name), { direction: 'top' }).addTo(detailLayer));
+    });
+    const nw = a.adding?.stop;
+    if (nw && inNZ(nw.lat, nw.lng)) {
+      L.marker([nw.lat, nw.lng], { icon: L.divIcon({ className: '', iconSize: [26, 26], iconAnchor: [13, 13], html: '<div class="mk on">+</div>' }) }).addTo(detailLayer);
+    }
+  }
+
+  function openAdminPreview() {
+    const ch = adminChanges();
+    let dlg = $('#admDlg');
+    if (!dlg) { dlg = h('dialog', { id: 'admDlg', 'aria-labelledby': 'admDlgTitle' }); document.body.append(dlg); }
+    const status = h('p', { class: 'dlg-status', role: 'status' });
+    const saveBtn = h('button', { type: 'button', class: 'primary', text: 'Opslaan', disabled: ch.blocked, onclick: async () => {
+      saveBtn.disabled = true; status.className = 'dlg-status'; status.textContent = 'Opslaan…';
+      const r = await saveRoute(false);
+      if (r.ok) { dlg.close(); return; }
+      saveBtn.disabled = false;
+      status.className = 'dlg-status err';
+      if (r.conflict) {
+        status.textContent = 'De route is intussen op een ander apparaat aangepast.';
+        actions.prepend(h('button', { type: 'button', class: 'ghost', text: 'Toch mijn versie opslaan', onclick: async () => { const r2 = await saveRoute(true); if (r2.ok) dlg.close(); else status.textContent = r2.msg; } }));
+      } else status.textContent = r.msg;
+    } });
+    const actions = h('div', { class: 'dlg-actions' }, h('span', { class: 'grow' }), h('button', { type: 'button', class: 'ghost', text: 'Terug', onclick: () => dlg.close() }), saveBtn);
+    dlg.replaceChildren(h('div', { class: 'dlg' },
+      h('h2', { id: 'admDlgTitle', text: 'Wijzigingen opslaan?' }),
+      h('ul', { class: 'adm-changes' }, ch.lines.map((t) => h('li', { text: t }))),
+      ch.warn.length ? h('div', { class: 'adm-warn' }, ch.warn.map((t) => h('p', { text: t }))) : null,
+      h('p', { class: 'hint', text: 'Na het opslaan kun je dit met "Laatste opslag ongedaan maken" terugdraaien.' }),
+      status, actions));
+    if (typeof dlg.showModal === 'function') dlg.showModal(); else dlg.setAttribute('open', '');
+  }
+
+  async function saveRoute(force) {
+    const a = state.admin;
+    recompute();
+    const body = cleanRoute(a.draft);
+    let r;
+    try {
+      r = await fetch('api/route', { method: 'PUT', cache: 'no-store', headers: { 'Content-Type': 'application/json', 'If-Match': force ? '*' : a.etag }, body: JSON.stringify(body) });
+    } catch { return { ok: false, msg: 'Geen verbinding met de server. Niet opgeslagen.' }; }
+    if (r.status === 412) { const j = await r.json(); a.remoteData = j.data; return { ok: false, conflict: true }; }
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) return { ok: false, msg: j.message ? `Niet opgeslagen: ${j.message}` : `Opslaan mislukt (status ${r.status}).` };
+    state.routeSrv = { data: body, etag: j.etag };
+    applyRoute(body);
+    startAdmin();
+    adminRender();
+    toast('Route opgeslagen');
+    return { ok: true };
+  }
+
+  async function undoLastRoute() {
+    if (!state.routeSrv) return;
+    if (adminDirty() && !confirm('Je niet-opgeslagen wijzigingen gaan verloren. Doorgaan?')) return;
+    if (!confirm('De route terugzetten naar de versie van vóór de laatste opslag?')) return;
+    let r;
+    try { r = await fetch('api/route/undo', { method: 'POST', cache: 'no-store', headers: { 'If-Match': state.routeSrv.etag } }); } catch { toast('Geen verbinding met de server.', true); return; }
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 412) { state.routeSrv = { data: j.data, etag: j.etag }; applyRoute(j.data); startAdmin(); adminRender(); toast('De route was net op een ander apparaat aangepast; bekijk hem en probeer opnieuw.', true); return; }
+    if (!r.ok) { toast(j.message || `Ongedaan maken lukte niet (status ${r.status}).`, true); return; }
+    state.routeSrv = { data: j.data, etag: j.etag };
+    applyRoute(j.data);
+    startAdmin();
+    adminRender();
+    toast('Laatste opslag ongedaan gemaakt');
+  }
+
   /* ---------- start ---------- */
+  /* Zet een (nieuwe) route in de app: stops, dagen, kop. Ook na opslaan of ongedaan maken in beheer. */
+  function applyRoute(route) {
+    state.route = route;
+    state.stops = route.stops.map((x, i) => ({ ...x, seq: i + 1, activities: Array.isArray(x.activities) ? x.activities : [] }));
+    state.byId = {};
+    state.stops.forEach((x) => { state.byId[x.id] = x; });
+    buildDays();
+    const first = state.stops[0], last = state.stops[state.stops.length - 1];
+    $('#sub').textContent = `${fmtDate(first.from)} tot ${fmtDate(last.to)} ${last.to.slice(0, 4)}`;
+    renderProgress();
+    if (state.sel && ((state.sel.type === 'stop' && !state.byId[state.sel.id]) || (state.sel.type === 'day' && !state.dayByDate[state.sel.id]))) state.sel = null;
+    if (map && !state.admin) drawRoute();
+  }
+
+
   async function boot() {
     $('#pickCancel').addEventListener('click', stopPicking);
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && state.picking) stopPicking(); });
     document.querySelectorAll('.seg button').forEach((b) => b.addEventListener('click', () => setIsland(b.dataset.island)));
     document.querySelectorAll('.tabs button').forEach((b) => b.addEventListener('click', () => go(null, b.dataset.view)));
     $('#btnToday').addEventListener('click', goToday);
+    $('#btnAdmin').addEventListener('click', () => go(null, 'admin'));
     bindReelDialog();
     registerSW();
 
@@ -1511,13 +2062,8 @@
     state.notes = clone(data.notes);
     state.sugg = clone(isObj(data.sugg) ? data.sugg : {});
     state.places = isObj(data.places) ? data.places : {};
-    state.stops = state.route.stops.map((s, i) => ({ ...s, seq: i + 1, activities: Array.isArray(s.activities) ? s.activities : [] }));
-    state.stops.forEach((s) => { state.byId[s.id] = s; });
-    buildDays();
-    const first = state.stops[0], last = state.stops[state.stops.length - 1];
-    $('#sub').textContent = `${fmtDate(first.from)} tot ${fmtDate(last.to)} ${state.route.year || last.to.slice(0, 4)}`;
+    applyRoute(state.route);
     updateNet();
-    renderProgress();
 
     if (!['zuid', 'noord', 'alles'].includes(state.island)) state.island = 'zuid';
     const rawHash = location.hash.slice(1);

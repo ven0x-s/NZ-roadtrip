@@ -111,6 +111,61 @@ async function seed() {
   }
 }
 
+/* ---------- migratie dagplanning ---------- */
+
+/* Dagplanningen (notes._days) en reels (links[].day) hingen aan een datum. Bij het verschuiven van de
+   route zouden ze dan loskomen. Nu hangen ze aan "<stopId>@<dagnummer binnen de stop>". Deze functie
+   zet oude datumsleutels om met de route van dat moment. Geeft het aantal omgezette sleutels terug. */
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+function dayKeyFor(route, date) {
+  const stops = route.stops || [];
+  const diff = (a, b) => Math.round((new Date(b + 'T00:00:00Z') - new Date(a + 'T00:00:00Z')) / 864e5);
+  for (const st of stops) if (st.from <= date && date < st.to) return `${st.id}@${diff(st.from, date)}`;
+  const last = stops[stops.length - 1];
+  if (last && date === last.to) return `${last.id}@${diff(last.from, date)}`;
+  return null;
+}
+function migrateDayKeys(notes, route) {
+  let n = 0;
+  if (!isObj(notes)) return 0;
+  if (isObj(notes._days)) {
+    for (const k of Object.keys(notes._days)) {
+      if (!DATE_RE.test(k)) continue;
+      const nk = dayKeyFor(route, k);
+      if (!nk) continue; // valt buiten de route: laten staan, niets weggooien
+      const old = notes._days[k];
+      const cur = notes._days[nk];
+      if (isObj(cur) && isObj(old)) {
+        const ids = new Set((cur.items || []).map((x) => x.id));
+        cur.items = [...(cur.items || []), ...(old.items || []).filter((x) => !ids.has(x.id))];
+        if (old.note && old.note !== cur.note) cur.note = cur.note ? cur.note + '\n\n' + old.note : old.note;
+      } else notes._days[nk] = old;
+      delete notes._days[k];
+      n++;
+    }
+  }
+  for (const [k, e] of Object.entries(notes)) {
+    if (k === '_days' || !isObj(e) || !Array.isArray(e.links)) continue;
+    for (const l of e.links) {
+      if (isObj(l) && typeof l.day === 'string' && DATE_RE.test(l.day)) {
+        const nk = dayKeyFor(route, l.day);
+        if (nk) { l.day = nk; n++; }
+      }
+    }
+  }
+  return n;
+}
+
+async function migrateOnStart() {
+  const notes = JSON.parse((await readDoc('notes')).buf.toString('utf8'));
+  const route = JSON.parse((await readDoc('route')).buf.toString('utf8'));
+  const n = migrateDayKeys(notes, route);
+  if (!n) return;
+  await backup('notes');
+  await atomicWrite(docPath('notes'), Buffer.from(JSON.stringify(notes, null, 1) + '\n'));
+  log(`migratie: ${n} dagplanning/reel sleutel(s) van datum naar stop@dag omgezet (backup gemaakt)`);
+}
+
 /* ---------- validatie ---------- */
 
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -304,18 +359,74 @@ async function apiPlacesImport(req, res) {
   });
 }
 
+const NZ_BOUNDS = { latMin: -48, latMax: -34, lngMin: 165, lngMax: 179 };
+const inNZ = (lat, lng) => typeof lat === 'number' && typeof lng === 'number'
+  && lat >= NZ_BOUNDS.latMin && lat <= NZ_BOUNDS.latMax && lng >= NZ_BOUNDS.lngMin && lng <= NZ_BOUNDS.lngMax;
+const addDaysIso = (iso, n) => { const d = new Date(iso + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+
+/* Route: unieke ids (ook van verwijderde stops, zodat een nieuwe stop nooit oude notities erft),
+   aaneengesloten data (to = from + nights = from van de volgende stop) en coördinaten binnen NZ. */
 function validateRoute(doc) {
   if (!isObj(doc) || !Array.isArray(doc.stops) || !doc.stops.length) return 'route moet een object met een niet-lege lijst stops zijn';
+  if (doc.deleted !== undefined && !Array.isArray(doc.deleted)) return 'deleted moet een lijst zijn';
   const ids = new Set();
-  for (const s of doc.stops) {
-    if (!isObj(s) || typeof s.id !== 'string' || !s.id) return 'elke stop heeft een id nodig';
+  const actIds = new Set();
+  const islands = isObj(doc.islands) ? Object.keys(doc.islands) : ['zuid', 'noord'];
+  for (const s of [...doc.stops, ...(doc.deleted || [])]) {
+    if (!isObj(s) || typeof s.id !== 'string' || !/^[a-z0-9][a-z0-9-]{0,60}$/.test(s.id)) return `elke stop heeft een id nodig (kleine letters, cijfers en -): ${isObj(s) ? s.id : s}`;
     if (ids.has(s.id)) return `dubbele stop id: ${s.id}`;
     ids.add(s.id);
+  }
+  for (let i = 0; i < doc.stops.length; i++) {
+    const s = doc.stops[i];
+    if (typeof s.name !== 'string' || !s.name.trim() || s.name.length > 120) return `stop ${s.id}: naam ontbreekt of is te lang`;
+    if (!islands.includes(s.island)) return `stop ${s.id}: eiland moet ${islands.join(' of ')} zijn`;
     if (!isDate(s.from) || !isDate(s.to)) return `stop ${s.id}: from en to moeten JJJJ-MM-DD zijn`;
-    if (typeof s.lat !== 'number' || typeof s.lng !== 'number') return `stop ${s.id}: lat en lng moeten getallen zijn`;
+    if (!Number.isInteger(s.nights) || s.nights < 1 || s.nights > 60) return `stop ${s.id}: nights moet een heel getal van 1 tot 60 zijn`;
+    if (addDaysIso(s.from, s.nights) !== s.to) return `stop ${s.id}: to (${s.to}) klopt niet met from + ${s.nights} nachten`;
+    if (i > 0 && doc.stops[i - 1].to !== s.from) return `stop ${s.id}: begint op ${s.from}, maar de vorige stop eindigt op ${doc.stops[i - 1].to}`;
+    if (!inNZ(s.lat, s.lng)) return `stop ${s.id}: coördinaten liggen niet in Nieuw-Zeeland`;
+    for (const k of ['arrive', 'sleep']) if (s[k] !== undefined && s[k] !== null && (typeof s[k] !== 'string' || s[k].length > 300)) return `stop ${s.id}: ${k} moet tekst zijn (max 300)`;
     if (s.activities !== undefined && !Array.isArray(s.activities)) return `stop ${s.id}: activities moet een lijst zijn`;
+    for (const a of s.activities || []) {
+      if (!isObj(a) || typeof a.id !== 'string' || !a.id) return `stop ${s.id}: elke activiteit heeft een id nodig`;
+      if (actIds.has(a.id)) return `dubbele activiteit id: ${a.id}`;
+      actIds.add(a.id);
+      if (typeof a.name !== 'string' || !a.name.trim()) return `activiteit ${a.id}: naam ontbreekt`;
+      if (!inNZ(a.lat, a.lng)) return `activiteit ${a.id}: coördinaten liggen niet in Nieuw-Zeeland`;
+    }
+  }
+  if (doc.ferry !== undefined && doc.ferry !== null) {
+    if (!isObj(doc.ferry) || !isDate(doc.ferry.date)) return 'ferry.date moet JJJJ-MM-DD zijn';
   }
   return null;
+}
+
+/* Zet de route terug naar de versie van vóór de laatste opslag (nieuwste backup). Dat maakt zelf ook
+   een backup, dus nog een keer drukken zet de wijziging weer terug. If-Match is verplicht, zodat je
+   niet per ongeluk de opslag van iemand anders ongedaan maakt. */
+async function apiRouteUndo(req, res) {
+  const ifMatch = req.headers['if-match'];
+  if (!ifMatch) return sendJson(res, 428, { error: 'if_match_required' });
+  return withLock('route', async () => {
+    const cur = await readDoc('route');
+    if (ifMatch !== '*' && ifMatch !== cur.etag) return sendJson(res, 412, { error: 'conflict', etag: cur.etag, data: JSON.parse(cur.buf.toString('utf8')) }, { ETag: cur.etag });
+    const files = (await fsp.readdir(BACKUP_DIR)).filter((f) => f.startsWith('route-') && f.endsWith('.json')).sort();
+    for (let i = files.length - 1; i >= 0; i--) {
+      const buf = await fsp.readFile(path.join(BACKUP_DIR, files[i]));
+      if (etagOf(buf) === cur.etag) continue; // identiek aan de huidige versie
+      let doc;
+      try { doc = JSON.parse(buf.toString('utf8')); } catch { continue; }
+      if (validateRoute(doc)) continue;
+      await backup('route');
+      const out = Buffer.from(JSON.stringify(doc, null, 1) + '\n');
+      await atomicWrite(docPath('route'), out);
+      const etag = etagOf(out);
+      log(`route ongedaan gemaakt: terug naar ${files[i]}`);
+      return sendJson(res, 200, { ok: true, etag, restoredFrom: files[i], data: doc }, { ETag: etag });
+    }
+    return sendJson(res, 404, { error: 'no_backup', message: 'Er is geen eerdere versie van de route om naar terug te gaan.' });
+  });
 }
 
 /* ---------- HTTP helpers ---------- */
@@ -366,6 +477,9 @@ async function apiDoc(req, res, name) {
   let doc;
   try { doc = JSON.parse(raw.toString('utf8')); } catch {
     return sendJson(res, 400, { error: 'invalid_json' });
+  }
+  if (name === 'notes') {
+    try { migrateDayKeys(doc, JSON.parse((await readDoc('route')).buf.toString('utf8'))); } catch { /* route onleesbaar: niet migreren */ }
   }
   const problem = DOCS[name](doc);
   if (problem) return sendJson(res, 422, { error: 'invalid_document', message: problem });
@@ -491,6 +605,10 @@ async function handle(req, res) {
       if (req.method !== 'POST') return sendJson(res, 405, { error: 'method_not_allowed' }, { Allow: 'POST' });
       return apiSuggestionsImport(req, res);
     }
+    if (p === '/api/route/undo') {
+      if (req.method !== 'POST') return sendJson(res, 405, { error: 'method_not_allowed' }, { Allow: 'POST' });
+      return apiRouteUndo(req, res);
+    }
     if (p === '/api/places/import') {
       if (req.method !== 'POST') return sendJson(res, 405, { error: 'method_not_allowed' }, { Allow: 'POST' });
       return apiPlacesImport(req, res);
@@ -513,6 +631,7 @@ server.keepAliveTimeout = 65000;
 
 async function main() {
   await seed();
+  await migrateOnStart();
   server.listen(PORT, HOST, () => log(`NZ-roadtrip ${VERSION} luistert op http://${HOST}:${PORT}  DATA_DIR=${DATA_DIR}`));
 }
 

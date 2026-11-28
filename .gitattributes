@@ -1,0 +1,11 @@
+# Altijd LF in de repository en in de werkmap (deploy.sh en Dockerfile breken met CRLF).
+* text=auto eol=lf
+*.sh text eol=lf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.woff binary
+*.woff2 binary

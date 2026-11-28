@@ -122,3 +122,66 @@ test('plekken: import vervangt per stop, valideert https en lengte', async () =>
   const health = await (await fetch(BASE + '/api/health')).json();
   assert.ok(health.docs.places && health.docs.places.etag);
 });
+
+/* ---- Reis beheren ---- */
+const addDays = (iso, n) => { const d = new Date(iso + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+function recompute(route) { let cur = route.stops[0].from; for (const s of route.stops) { s.from = cur; s.to = addDays(cur, s.nights); cur = s.to; } return route; }
+async function getRoute() { const r = await fetch(BASE + '/api/route'); return { etag: r.headers.get('etag'), doc: await r.json() }; }
+
+test('route: strengere validatie (data, ids, NZ-grenzen)', async () => {
+  const { etag, doc } = await getRoute();
+  const bad = async (mut, re) => {
+    const d = structuredClone(doc); mut(d);
+    const r = await put('route', d, etag);
+    assert.equal(r.status, 422, re.source);
+    assert.match((await r.json()).message, re);
+  };
+  await bad((d) => { d.stops[1].nights += 1; }, /klopt niet met from/);
+  await bad((d) => { d.stops[2].from = addDays(d.stops[2].from, 1); d.stops[2].to = addDays(d.stops[2].to, 1); }, /vorige stop eindigt/);
+  await bad((d) => { d.stops[0].lat = 52.37; d.stops[0].lng = 4.89; }, /niet in Nieuw-Zeeland/);
+  await bad((d) => { d.deleted = [{ ...d.stops[3] }]; }, /dubbele stop id/);
+  await bad((d) => { d.stops[0].id = 'Met Spatie'; }, /id nodig/);
+  await bad((d) => { d.stops[0].activities[0].lat = 0; }, /activiteit .* Nieuw-Zeeland/);
+});
+
+test('route: invoegen, verlengen, verwijderen naar deleted en ongedaan maken', async () => {
+  let { etag, doc } = await getRoute();
+  const before = structuredClone(doc);
+  doc.stops.splice(1, 0, { id: 'akaroa', island: 'zuid', name: 'Akaroa', from: '', to: '', nights: 1, lat: -43.8, lng: 172.97, activities: [] });
+  doc.stops[3].nights += 1;
+  const [gone] = doc.stops.splice(5, 1);
+  doc.deleted = [{ ...gone, deletedAt: '2026-11-28', deletedIndex: 5 }];
+  recompute(doc);
+  doc.ferry.date = doc.stops.find((s) => s.island === 'noord').from;
+  let r = await put('route', doc, etag);
+  assert.equal(r.status, 200, JSON.stringify(await r.clone().json()));
+  etag = (await r.json()).etag;
+  const saved = (await getRoute()).doc;
+  assert.equal(saved.stops[1].id, 'akaroa');
+  assert.equal(saved.deleted[0].id, gone.id);
+  // einddatum: +1 (Akaroa) +1 (verlengd) - nachten van de verwijderde stop
+  assert.equal(saved.stops.at(-1).to, addDays(before.stops.at(-1).to, 2 - gone.nights));
+
+  assert.equal((await fetch(BASE + '/api/route/undo', { method: 'POST' })).status, 428);
+  assert.equal((await fetch(BASE + '/api/route/undo', { method: 'POST', headers: { 'If-Match': '"oud"' } })).status, 412);
+  r = await fetch(BASE + '/api/route/undo', { method: 'POST', headers: { 'If-Match': etag } });
+  assert.equal(r.status, 200);
+  const undone = (await getRoute()).doc;
+  assert.equal(undone.stops.length, before.stops.length);
+  assert.equal(undone.stops[1].id, before.stops[1].id);
+  assert.ok(!undone.deleted || !undone.deleted.length);
+});
+
+test('notities: oude datumsleutels worden bij opslaan omgezet naar stop@dag', async () => {
+  const r = await fetch(BASE + '/api/notes');
+  const doc = await r.json();
+  const route = (await getRoute()).doc;
+  const s = route.stops[3];
+  doc._days = { ...(doc._days || {}), [addDays(s.from, 1)]: { items: [{ id: 'x1', text: 'Oud', done: false }], note: '' } };
+  doc[s.id] = { ...(doc[s.id] || {}), notes: '', campings: [], links: [{ id: 'lx', url: 'https://example.com', day: s.from }] };
+  assert.equal((await put('notes', doc, r.headers.get('etag'))).status, 200);
+  const after = await (await fetch(BASE + '/api/notes')).json();
+  assert.ok(after._days[`${s.id}@1`], 'dagplanning omgezet');
+  assert.equal(after._days[addDays(s.from, 1)], undefined);
+  assert.equal(after[s.id].links[0].day, `${s.id}@0`);
+});
