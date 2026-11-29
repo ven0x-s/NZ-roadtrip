@@ -31,7 +31,9 @@ tar -czf - \
 echo "==> Image bouwen en container starten (docker compose up -d --build)"
 ssh "${SSH_OPTS[@]}" "$NAS" "set -e
   cd '$REMOTE_DIR/app'
-  docker compose up -d --build --remove-orphans
+  # Cloudflare Tunnel (nz.rickable.io) alleen als het token-bestand naast de app staat.
+  PROFILE=''; if [ -s '$REMOTE_DIR/tunnel.env' ]; then PROFILE='--profile tunnel'; fi
+  docker compose \$PROFILE up -d --build --remove-orphans
   docker image prune -f --filter label=com.docker.compose.project=nz-roadtrip >/dev/null 2>&1 || true"
 
 echo "==> Wachten tot de container gezond is"

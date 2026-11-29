@@ -159,6 +159,8 @@
     const etag = r.headers.get('ETag');
     if (!etag) throw new Error('geen ETag');
     if (r.headers.get('X-NZR-Read-Only') === '1') state.readOnly = true;
+    const adminUrl = r.headers.get('X-NZR-Admin-Url');
+    if (adminUrl && /^https:\/\//.test(adminUrl)) state.adminUrl = adminUrl;
     return { data: await r.json(), etag, offline: r.headers.get('X-NZR-Offline') === '1' };
   }
 
@@ -288,7 +290,14 @@
     else if (state.offline) { p.hidden = false; p.textContent = 'Offline'; p.title = 'Je ziet de laatst opgeslagen versie; bewerken kan weer zodra er verbinding is'; }
     else p.hidden = true;
     $('#fabReel').hidden = !canWrite();
-    $('#btnAdmin').hidden = state.readOnly;
+    // Publieke site: de knop wordt "Admin" en springt naar de bewerkbare Tailscale-link (thuis of met Tailscale aan).
+    const ba = $('#btnAdmin');
+    ba.hidden = state.readOnly && !state.adminUrl;
+    if (state.readOnly && state.adminUrl) {
+      ba.textContent = 'Admin';
+      ba.setAttribute('aria-label', 'Naar de bewerkbare versie (via Tailscale)');
+      ba.title = 'Opent de bewerkbare versie via Tailscale';
+    }
   }
 
   /* ---------- kaart ---------- */
@@ -2050,7 +2059,10 @@
     document.querySelectorAll('.seg button').forEach((b) => b.addEventListener('click', () => setIsland(b.dataset.island)));
     document.querySelectorAll('.tabs button').forEach((b) => b.addEventListener('click', () => go(null, b.dataset.view)));
     $('#btnToday').addEventListener('click', goToday);
-    $('#btnAdmin').addEventListener('click', () => go(null, 'admin'));
+    $('#btnAdmin').addEventListener('click', () => {
+      if (state.readOnly) { if (state.adminUrl) location.href = state.adminUrl + location.hash; return; }
+      go(null, 'admin');
+    });
     bindReelDialog();
     registerSW();
 

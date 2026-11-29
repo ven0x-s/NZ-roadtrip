@@ -16,9 +16,31 @@ services:
       - "8095:8080"
     environment:
       BACKUP_KEEP: "30"
+      # Admin-knop op de publieke site (nz.rickable.io / Funnel) springt hierheen: de bewerkbare Tailscale-link.
+      ADMIN_URL: https://ugreen-nas.tail863860.ts.net:8443
       TZ: Europe/Amsterdam
     volumes:
       - ${NZ_DATA_DIR:-/volume1/docker/nz-roadtrip/data}:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+  # Cloudflare Tunnel voor https://nz.rickable.io (publiek, alleen lezen: de server herkent de Cf-Connecting-IP header).
+  # Start alleen als ../tunnel.env bestaat (TUNNEL_TOKEN=...); deploy.sh zet dan het profiel "tunnel" aan.
+  # De hostnaam en de doel-URL (http://nz-roadtrip:8080) staan in het Cloudflare Zero Trust dashboard.
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: nz-roadtrip-tunnel
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    env_file:
+      - path: ../tunnel.env
+        required: false
+    depends_on:
+      - nz-roadtrip
     logging:
       driver: json-file
       options:

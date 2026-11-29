@@ -19,6 +19,8 @@ const PORT = intEnv('PORT', 8080);
 const HOST = process.env.HOST || '0.0.0.0';
 const DATA_DIR = path.resolve(APP_DIR, process.env.DATA_DIR || 'data-store');
 const SEED_DIR = path.resolve(APP_DIR, process.env.SEED_DIR || 'data');
+/* Bewerk-link (Tailscale) voor de Admin-knop op de publieke, alleen-lezen site. Alleen https. */
+const ADMIN_URL = /^https:\/\/[^\s"<>]+$/.test(process.env.ADMIN_URL || '') ? process.env.ADMIN_URL : '';
 const BACKUP_DIR = path.join(DATA_DIR, 'backups');
 const BACKUP_KEEP = intEnv('BACKUP_KEEP', 30);
 const MAX_BODY = 2 * 1024 * 1024;
@@ -592,7 +594,9 @@ const notFound = (res) => send(res, 404, 'Niet gevonden\n', { 'Content-Type': 't
 
 /* ---------- server ---------- */
 
-const isPublic = (req) => req.headers['tailscale-funnel-request'] !== undefined;
+/* Publiek = via Tailscale Funnel of via Cloudflare Tunnel (nz.rickable.io). Beide proxies zetten hun header zelf,
+   een bezoeker kan hem niet weghalen. Rechtstreeks via het tailnet of het LAN ontbreken ze: dan mag bewerken. */
+const isPublic = (req) => req.headers['tailscale-funnel-request'] !== undefined || req.headers['cf-connecting-ip'] !== undefined;
 
 async function handle(req, res) {
   let url;
@@ -604,6 +608,7 @@ async function handle(req, res) {
      (een bezoeker kan hem dus niet weghalen); verzoeken uit het tailnet hebben hem niet. */
   if (isPublic(req)) {
     res.setHeader('X-NZR-Read-Only', '1');
+    if (ADMIN_URL) res.setHeader('X-NZR-Admin-Url', ADMIN_URL);
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       return sendJson(res, 403, { error: 'read_only', message: 'Publieke link: alleen lezen. Bewerken kan via Tailscale.' });
     }

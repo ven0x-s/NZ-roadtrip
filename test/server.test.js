@@ -14,7 +14,7 @@ let proc;
 
 before(async () => {
   proc = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-    env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR: DATA, BACKUP_KEEP: '2' }, stdio: 'ignore',
+    env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR: DATA, BACKUP_KEEP: '2', ADMIN_URL: 'https://admin.example.ts.net:8443' }, stdio: 'ignore',
   });
   for (let i = 0; i < 50; i++) {
     try { if ((await fetch(BASE + '/api/health')).ok) return; } catch { /* nog niet klaar */ }
@@ -191,6 +191,7 @@ test('publieke link (Tailscale Funnel): alleen lezen', async () => {
   const g = await fetch(BASE + '/api/notes', { headers: F });
   assert.equal(g.status, 200);
   assert.equal(g.headers.get('x-nzr-read-only'), '1');
+  assert.equal(g.headers.get('x-nzr-admin-url'), 'https://admin.example.ts.net:8443');
   const etag = g.headers.get('etag');
   const doc = await g.json();
   const p = await fetch(BASE + '/api/notes', { method: 'PUT', headers: { ...F, 'Content-Type': 'application/json', 'If-Match': etag }, body: JSON.stringify(doc) });
@@ -202,7 +203,11 @@ test('publieke link (Tailscale Funnel): alleen lezen', async () => {
   const h = await (await fetch(BASE + '/api/health', { headers: F })).json();
   assert.equal(h.dataDir, undefined);
   assert.equal((await fetch(BASE + '/', { headers: F })).status, 200);
+  // Cloudflare Tunnel (nz.rickable.io) is ook publiek.
+  const c = await fetch(BASE + '/api/notes', { method: 'PUT', headers: { 'Cf-Connecting-IP': '203.0.113.9', 'Content-Type': 'application/json', 'If-Match': etag }, body: JSON.stringify(doc) });
+  assert.equal(c.status, 403);
   // Zonder de header (tailnet) blijft alles gewoon bewerkbaar.
   const t = await fetch(BASE + '/api/notes');
   assert.equal(t.headers.get('x-nzr-read-only'), null);
+  assert.equal(t.headers.get('x-nzr-admin-url'), null);
 });
