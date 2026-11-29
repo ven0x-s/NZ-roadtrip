@@ -33,6 +33,7 @@
     showHidden: new Set(),
     api: false,          // draait er een server met api/notes?
     offline: false,
+    readOnly: false,     // publieke link (Tailscale Funnel): alleen meekijken
     island: store.get(KEY.island) || 'zuid',
     view: store.get(KEY.view) === 'stops' ? 'stops' : 'days',
     sel: null,           // { type: 'stop' | 'day', id }
@@ -40,7 +41,7 @@
     openMedia: new Set(),
     pendingRender: false,
   };
-  const canWrite = () => state.api && !state.offline;
+  const canWrite = () => state.api && !state.offline && !state.readOnly;
 
   /* ---------- kleine helpers ---------- */
   const $ = (s, r = document) => r.querySelector(s);
@@ -157,6 +158,7 @@
     if (!r.ok) throw new Error('status ' + r.status);
     const etag = r.headers.get('ETag');
     if (!etag) throw new Error('geen ETag');
+    if (r.headers.get('X-NZR-Read-Only') === '1') state.readOnly = true;
     return { data: await r.json(), etag, offline: r.headers.get('X-NZR-Offline') === '1' };
   }
 
@@ -282,9 +284,11 @@
   function updateNet() {
     const p = $('#netpill');
     if (!state.api) { p.hidden = false; p.textContent = 'Alleen lezen'; p.title = 'Geen opslagserver gevonden'; }
+    else if (state.readOnly) { p.hidden = false; p.textContent = 'Alleen lezen'; p.title = 'Publieke link: je kijkt mee, bewerken kan alleen via Tailscale'; }
     else if (state.offline) { p.hidden = false; p.textContent = 'Offline'; p.title = 'Je ziet de laatst opgeslagen versie; bewerken kan weer zodra er verbinding is'; }
     else p.hidden = true;
     $('#fabReel').hidden = !canWrite();
+    $('#btnAdmin').hidden = state.readOnly;
   }
 
   /* ---------- kaart ---------- */
@@ -1418,6 +1422,7 @@
     p.querySelectorAll('[data-keep]').forEach((el) => { kept[el.dataset.keep] = el.value; });
     const focusKey = document.activeElement?.dataset?.keep;
     p.replaceChildren();
+    if (state.readOnly && state.view === 'admin') state.view = 'days';
     document.querySelectorAll('.tabs button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === state.view)));
     document.body.classList.toggle('admin-mode', state.view === 'admin' && !state.sel);
     if (!state.sel) (state.view === 'admin' ? renderAdmin : state.view === 'days' ? renderDayList : renderStopList)(p);
@@ -1449,7 +1454,7 @@
     const raw = decodeURIComponent(location.hash.slice(1));
     if (!raw) return { sel: null, view: 'days' };
     if (raw === 'stops' || raw === 'dagen') return { sel: null, view: raw === 'stops' ? 'stops' : 'days' };
-    if (raw === 'beheren') return { sel: null, view: 'admin' };
+    if (raw === 'beheren') return { sel: null, view: state.readOnly ? 'days' : 'admin' };
     const m = raw.match(/^dag-(\d{4}-\d{2}-\d{2})$/);
     if (m && state.dayByDate[m[1]]) return { sel: { type: 'day', id: m[1] }, view: 'days' };
     if (state.byId[raw]) return { sel: { type: 'stop', id: raw }, view: 'stops' };

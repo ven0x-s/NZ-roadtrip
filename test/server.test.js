@@ -185,3 +185,24 @@ test('notities: oude datumsleutels worden bij opslaan omgezet naar stop@dag', as
   assert.equal(after._days[addDays(s.from, 1)], undefined);
   assert.equal(after[s.id].links[0].day, `${s.id}@0`);
 });
+
+test('publieke link (Tailscale Funnel): alleen lezen', async () => {
+  const F = { 'Tailscale-Funnel-Request': '?1' };
+  const g = await fetch(BASE + '/api/notes', { headers: F });
+  assert.equal(g.status, 200);
+  assert.equal(g.headers.get('x-nzr-read-only'), '1');
+  const etag = g.headers.get('etag');
+  const doc = await g.json();
+  const p = await fetch(BASE + '/api/notes', { method: 'PUT', headers: { ...F, 'Content-Type': 'application/json', 'If-Match': etag }, body: JSON.stringify(doc) });
+  assert.equal(p.status, 403);
+  for (const u of ['/api/suggestions/import', '/api/places/import', '/api/route/undo']) {
+    assert.equal((await fetch(BASE + u, { method: 'POST', headers: F, body: '{}' })).status, 403, u);
+  }
+  assert.equal((await fetch(BASE + '/api/resolve?url=https://www.instagram.com/share/x', { headers: F })).status, 403);
+  const h = await (await fetch(BASE + '/api/health', { headers: F })).json();
+  assert.equal(h.dataDir, undefined);
+  assert.equal((await fetch(BASE + '/', { headers: F })).status, 200);
+  // Zonder de header (tailnet) blijft alles gewoon bewerkbaar.
+  const t = await fetch(BASE + '/api/notes');
+  assert.equal(t.headers.get('x-nzr-read-only'), null);
+});

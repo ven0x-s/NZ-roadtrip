@@ -2,7 +2,7 @@
    - HTML en data: eerst netwerk, bij geen verbinding de bewaarde versie.
    - App bestanden: uit de cache, op de achtergrond ververst. Verhoog VERSION bij elke release.
    - Kaarttegels: bewaard zodra je ze een keer hebt bekeken (begrensd). */
-const VERSION = 'v8';
+const VERSION = 'v9';
 const STATIC = 'nzr-static-' + VERSION;
 const DATA = 'nzr-data';
 const TILES = 'nzr-tiles';
@@ -15,8 +15,8 @@ const NET_TIMEOUT = 5000;
 const PRECACHE = [
   './',
   'index.html',
-  'assets/app.js?v=8',
-  'assets/style.css?v=8',
+  'assets/app.js?v=9',
+  'assets/style.css?v=9',
   'assets/vendor/leaflet/leaflet.js',
   'assets/vendor/leaflet/leaflet.css',
   'manifest.webmanifest',

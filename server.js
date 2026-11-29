@@ -592,11 +592,24 @@ const notFound = (res) => send(res, 404, 'Niet gevonden\n', { 'Content-Type': 't
 
 /* ---------- server ---------- */
 
+const isPublic = (req) => req.headers['tailscale-funnel-request'] !== undefined;
+
 async function handle(req, res) {
   let url;
   try { url = new URL(req.url, 'http://localhost'); } catch { return sendJson(res, 400, { error: 'bad_url' }); }
   let p;
   try { p = decodeURIComponent(url.pathname); } catch { return sendJson(res, 400, { error: 'bad_url' }); }
+
+  /* Publieke link via Tailscale Funnel: alleen lezen. tailscaled zet deze header zelf op elk Funnel-verzoek
+     (een bezoeker kan hem dus niet weghalen); verzoeken uit het tailnet hebben hem niet. */
+  if (isPublic(req)) {
+    res.setHeader('X-NZR-Read-Only', '1');
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      return sendJson(res, 403, { error: 'read_only', message: 'Publieke link: alleen lezen. Bewerken kan via Tailscale.' });
+    }
+    if (p === '/api/resolve') return sendJson(res, 403, { error: 'read_only' });
+    if (p === '/api/health') return sendJson(res, 200, { status: 'ok', readOnly: true });
+  }
 
   if (p.startsWith('/api/')) {
     const m = p.match(/^\/api\/(notes|route|suggestions|places)$/);
